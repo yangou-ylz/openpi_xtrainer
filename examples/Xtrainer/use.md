@@ -1791,8 +1791,8 @@ cd /home/chaijin/openpi
 source .venv/bin/activate
 
 python scripts/plot_training_metrics.py \
-  --metrics-file /data2/chaijin/checkpoints/xtrainer_4camera/xtrainer_4camera_3gpu_400k_run1/metrics/metrics.csv \
-  --output-dir /data2/chaijin/checkpoints/xtrainer_4camera/xtrainer_4camera_3gpu_400k_run1/evaluator_report \
+  --metrics-file /data2/chaijin/checkpoints/xtrainer_4camera/xtrainer_4camera_3gpu_80k_v2/metrics/metrics.csv \
+  --output-dir /data2/chaijin/checkpoints/xtrainer_4camera/xtrainer_4camera_3gpu_80k_v2/evaluator_report \
   --metrics loss val_loss grad_norm param_norm \
   --chart-type area \
   --metric-colors loss=#1f77b4 val_loss=#d62728 grad_norm=#2ca02c param_norm=#9467bd \

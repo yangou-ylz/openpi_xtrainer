@@ -76,6 +76,16 @@ from scripts.function_util import wait_period
 LCM_PAIR_TIMEOUT_S = 1.0
 
 
+def _wait_hz_period(control_hz: float, start_t: float) -> None:
+    """Wait until one control period has elapsed, where control_hz is in Hz."""
+    if control_hz <= 0:
+        return
+    period_s = 1.0 / control_hz
+    remaining = period_s - (time.time() - start_t)
+    if remaining > 0:
+        time.sleep(remaining)
+
+
 class XtrainerRobotController:
     """Xtrainer dual-arm robot controller"""
 
@@ -168,9 +178,9 @@ class XtrainerRobotController:
 
         # Smooth movement
         for jnt in np.linspace(current_joints, target_joints, steps):
-            self.env.step(jnt, self.flag_in)
             tic = time.time()
-            wait_period(self.control_freq, tic)
+            self.env.step(jnt, self.flag_in)
+            _wait_hz_period(self.control_freq, tic)
             if self.frame_sleep:
                 time.sleep(self.frame_sleep)
 
@@ -202,6 +212,58 @@ class XtrainerRobotController:
             time.sleep(self.frame_sleep)
         return True
 
+    def execute_action_smooth(
+        self,
+        action: np.ndarray,
+        max_step: float = 0.005,
+        min_substeps: int = 2,
+        frame_budget_s: float | None = None,
+        interp_target_hz: float | None = None,
+        check_safety: bool = True,
+    ):
+        """Execute one action using robot_pose_init-style linear interpolation."""
+        current_joints = self.get_current_joints()
+
+        if check_safety:
+            err_code, checked_action = servo_action_check(
+                action, current_joints, self.flag_in, step_len=0.6
+            )
+            if err_code == 0:
+                print(f"⚠️  Warning: Joint movement too large, skipping this frame")
+                return False
+            action = checked_action
+
+        max_delta = float(np.abs(action - current_joints).max())
+        if max_delta < 1e-6:
+            self.env.step(action, self.flag_in)
+            if self.frame_sleep:
+                time.sleep(self.frame_sleep)
+            return True
+
+        interpolation_steps = max(int(np.ceil(max_delta / max(max_step, 1e-6))), 1)
+        budget_substeps = 1
+        if frame_budget_s is not None and frame_budget_s > 0 and interp_target_hz is not None and interp_target_hz > 0:
+            budget_substeps = max(int(np.ceil(frame_budget_s * interp_target_hz)), 1)
+        substeps = max(interpolation_steps, max(min_substeps, 1), budget_substeps)
+        substeps = min(substeps, 150)
+        waypoints = np.linspace(current_joints, action, substeps + 1)[1:]
+
+        per_step_budget_s = 0.0
+        if frame_budget_s is not None and frame_budget_s > 0 and interp_target_hz is not None and interp_target_hz > 0:
+            per_step_budget_s = frame_budget_s / substeps
+
+        for waypoint in waypoints:
+            step_start = time.time()
+            self.env.step(waypoint, self.flag_in)
+            if per_step_budget_s > 0:
+                remaining = per_step_budget_s - (time.time() - step_start)
+                if remaining > 0:
+                    time.sleep(remaining)
+
+        if self.frame_sleep:
+            time.sleep(self.frame_sleep)
+        return True
+
     def close(self):
         """Close the robot connection"""
         print(" Closing robot connection")
@@ -226,6 +288,19 @@ class BridgeArgs:
     speed_scale: float = 1.0
     frame_sleep: float = 0.0
     action_delay: float = 0.05
+    smooth_execute: bool = False
+    smooth_max_step: float = 0.005
+    smooth_min_substeps: int = 2
+    interp_target_hz: float = 0.0
+    joint_ema_alpha: float = 1.0
+    max_joint_delta: float = 0.0
+    gripper_deadband: float = 0.0
+    gripper_alpha: float = 1.0
+    gripper_open_threshold: float = 0.30
+    gripper_close_threshold: float = 0.70
+    gripper_close_confirm_frames: int = 2
+    gripper_open_confirm_frames: int = 8
+    verbose_action_log: bool = False
     skip_init: bool = False
     dry_run: bool = False
 
@@ -264,7 +339,7 @@ class CameraStreamer:
 
     def start(self):
         mapping = {
-            "top": ("top", True),
+            "top": ("top", False),
             "left": ("left", False),
             "right": ("right", True),
             "bottom": ("bottom",True)
@@ -313,10 +388,13 @@ class RobotActionPlayer:
         self.controller = controller
         self.args = args
         self._last_action_time = time.time()
+        self._last_commanded_action: Optional[np.ndarray] = None
 
         # Automatically find the indices of left and right grippers based on joint_names
         self.left_gripper_idx = None
         self.right_gripper_idx = None
+        self._gripper_latched_values: dict[int, float] = {}
+        self._gripper_pending_counts: dict[int, int] = {}
         try:
             self.left_gripper_idx = args.joint_names.index("left_gripper")
             self.right_gripper_idx = args.joint_names.index("right_gripper")
@@ -328,6 +406,94 @@ class RobotActionPlayer:
                 "⚠️ left_gripper or right_gripper not found in joint_names, gripper values will not be printed."
             )
 
+    def _apply_action_postprocess(self, action: np.ndarray) -> np.ndarray:
+        """Smooth and clamp commands before sending them to the robot."""
+        processed = np.asarray(action, dtype=np.float64).copy()
+
+        if self._last_commanded_action is None:
+            if self.controller is not None:
+                self._last_commanded_action = self.controller.get_current_joints().astype(np.float64)
+            else:
+                self._last_commanded_action = processed.copy()
+
+        previous = self._last_commanded_action.copy()
+
+        # Alpha=1 means no EMA; values below 1 blend with the previous command.
+        alpha = float(np.clip(self.args.joint_ema_alpha, 0.0, 1.0))
+        if alpha < 0.999:
+            processed = alpha * processed + (1.0 - alpha) * previous
+
+        # Non-positive max_joint_delta disables this clamp.
+        max_delta = float(self.args.max_joint_delta)
+        if max_delta > 0:
+            delta = np.clip(processed - previous, -max_delta, max_delta)
+            processed = previous + delta
+
+        # Keep gripper post-process optional so the default path stays close to direct linear playback.
+        gripper_alpha = float(np.clip(self.args.gripper_alpha, 0.0, 1.0))
+        gripper_deadband = max(float(self.args.gripper_deadband), 0.0)
+        open_threshold = float(np.clip(self.args.gripper_open_threshold, 0.0, 1.0))
+        close_threshold = float(np.clip(self.args.gripper_close_threshold, 0.0, 1.0))
+        if close_threshold < open_threshold:
+            close_threshold = open_threshold
+        close_confirm_frames = max(int(self.args.gripper_close_confirm_frames), 1)
+        open_confirm_frames = max(int(self.args.gripper_open_confirm_frames), 1)
+        for gripper_idx in (self.left_gripper_idx, self.right_gripper_idx):
+            if gripper_idx is None:
+                continue
+            raw_value = float(np.clip(processed[gripper_idx], 0.0, 1.0))
+            if gripper_deadband > 0 and abs(processed[gripper_idx] - previous[gripper_idx]) < gripper_deadband:
+                processed[gripper_idx] = previous[gripper_idx]
+            elif gripper_alpha < 0.999:
+                processed[gripper_idx] = (
+                    gripper_alpha * processed[gripper_idx]
+                    + (1.0 - gripper_alpha) * previous[gripper_idx]
+                )
+
+            candidate_value = float(np.clip(processed[gripper_idx], 0.0, 1.0))
+            latched_value = self._gripper_latched_values.get(gripper_idx, raw_value)
+            if latched_value <= open_threshold:
+                latched_value = 0.0
+            elif latched_value >= close_threshold:
+                latched_value = 1.0
+
+            requested_state: float | None = None
+            if candidate_value <= open_threshold:
+                requested_state = 0.0
+            elif candidate_value >= close_threshold:
+                requested_state = 1.0
+
+            current_state: float | None = None
+            if latched_value <= open_threshold:
+                current_state = 0.0
+            elif latched_value >= close_threshold:
+                current_state = 1.0
+
+            if requested_state is None or requested_state == current_state:
+                self._gripper_pending_counts[gripper_idx] = 0
+                processed[gripper_idx] = latched_value
+            else:
+                next_count = self._gripper_pending_counts.get(gripper_idx, 0) + 1
+                required_frames = close_confirm_frames if requested_state > 0.5 else open_confirm_frames
+                if next_count >= required_frames:
+                    latched_value = requested_state
+                    self._gripper_pending_counts[gripper_idx] = 0
+                else:
+                    self._gripper_pending_counts[gripper_idx] = next_count
+                self._gripper_latched_values[gripper_idx] = latched_value
+                processed[gripper_idx] = latched_value
+
+            processed[gripper_idx] = np.clip(processed[gripper_idx], 0.0, 1.0)
+            self._gripper_latched_values[gripper_idx] = float(processed[gripper_idx])
+
+        self._last_commanded_action = processed.copy()
+        return processed
+
+    def get_last_commanded_action(self) -> Optional[np.ndarray]:
+        if self._last_commanded_action is None:
+            return None
+        return self._last_commanded_action.copy()
+
     def play(self, actions: np.ndarray):
 
         if actions.size == 0:
@@ -336,19 +502,22 @@ class RobotActionPlayer:
             print("🛈 Dry-run: skip robot playback")
             return
 
-        adjusted_freq = self.args.control_freq / max(self.args.speed_scale, 1e-3)
+        adjusted_freq = self.args.control_freq * max(self.args.speed_scale, 1e-3)
+        frame_period_s = 1.0 / adjusted_freq if adjusted_freq > 0 else 0.0
 
         for idx, action in enumerate(actions):
+            action = self._apply_action_postprocess(action)
 
             if self.args.action_delay > 0:
                 delay_start = time.time()
-                print(f" Frame {idx} pre-delay {self.args.action_delay:.3f}s...")
+                if self.args.verbose_action_log:
+                    print(f" Frame {idx} pre-delay {self.args.action_delay:.3f}s...")
                 time.sleep(self.args.action_delay)
                 actual_delay = time.time() - delay_start
                 if actual_delay > self.args.action_delay * 1.1:  # Allow 10% error
                     print(f"⚠️  Actual delay {actual_delay:.3f}s exceeds expected limit")
 
-            if self.left_gripper_idx is not None and self.right_gripper_idx is not None:
+            if self.args.verbose_action_log and self.left_gripper_idx is not None and self.right_gripper_idx is not None:
                 left_g = float(action[self.left_gripper_idx])
                 right_g = float(action[self.right_gripper_idx])
                 print(
@@ -357,12 +526,22 @@ class RobotActionPlayer:
 
             # 2. Execute action
             tic = time.time()
-            success = self.controller.execute_action(action, check_safety=True)
+            if self.args.smooth_execute:
+                success = self.controller.execute_action_smooth(
+                    action,
+                    max_step=self.args.smooth_max_step,
+                    min_substeps=self.args.smooth_min_substeps,
+                    frame_budget_s=frame_period_s if self.args.interp_target_hz > 0 else None,
+                    interp_target_hz=self.args.interp_target_hz,
+                    check_safety=True,
+                )
+            else:
+                success = self.controller.execute_action(action, check_safety=True)
             if not success:
                 print(f"⚠️  Action frame {idx} skipped due to safety check.")
 
             # 3. Control frequency wait
-            wait_period(adjusted_freq, tic)
+            _wait_hz_period(adjusted_freq, tic)
 
             # 4. Additional frame sleep (if configured)
             if self.args.frame_sleep > 0:
@@ -372,10 +551,11 @@ class RobotActionPlayer:
             self._last_action_time = time.time()
 
             # Display frame information
-            frame_time = time.time() - tic
-            print(
-                f" Frame {idx} execution completed (duration {frame_time:.3f}s, total {time.time() - self._last_action_time + frame_time:.3f}s)"
-            )
+            if self.args.verbose_action_log:
+                frame_time = time.time() - tic
+                print(
+                    f" Frame {idx} execution completed (duration {frame_time:.3f}s, total {time.time() - self._last_action_time + frame_time:.3f}s)"
+                )
 
 
 class XtrainerMotionNode:

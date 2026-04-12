@@ -696,7 +696,7 @@ _CONFIGS = [
             repo_id="/data2/chaijin/lerobot_v2.1_data/grab_kebike",
             assets=AssetsConfig(
                 assets_dir="/data2/chaijin/lerobot_v2.1_data",
-                asset_id="grab_kebike",
+                asset_id="snack_cabinet_red_kebike_right_hand_lerobot",
             ),
             base_config=DataConfig(prompt_from_task=True),
             default_prompt="from snack cabinet grab red kebike into the yellow desk with right hand",
