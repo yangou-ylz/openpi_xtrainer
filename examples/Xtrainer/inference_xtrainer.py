@@ -93,6 +93,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--port", type=int, default=8000, help="openpi策略服务器端口")
     parser.add_argument("--prompt", default=DEFAULT_PROMPT, help="发送给策略的任务提示词")
     parser.add_argument("--image-size", type=int, default=224, help="策略输入图像尺寸")
+    parser.add_argument("--single-arm-right", action="store_true", help="启用右臂单臂模式：输入右臂7维+三摄像头，左臂保持锁定")
+    parser.add_argument("--raw-action-pass-through", action="store_true", help="尽量少处理动作并直接转发到底层控制器（仍保留底层安全检查）")
     
     # 推理规划相关参数
     parser.add_argument(
@@ -171,13 +173,21 @@ def build_display_canvas(
     width: int,
     height: int,
     fps: float,
+    single_arm_right: bool = False,
 ) -> np.ndarray:
-    panels = [
-        annotate_frame(resize_frame(top_bgr, width, height), "top"),
-        annotate_frame(resize_frame(left_bgr, width, height), "left_wrist"),
-        annotate_frame(resize_frame(right_bgr, width, height), "right_wrist"),
-        annotate_frame(resize_frame(bottom_bgr, width, height), "bottom"),
-    ]
+    if single_arm_right:
+        panels = [
+            annotate_frame(resize_frame(top_bgr, width, height), "top"),
+            annotate_frame(resize_frame(right_bgr, width, height), "right_wrist"),
+            annotate_frame(resize_frame(bottom_bgr, width, height), "bottom"),
+        ]
+    else:
+        panels = [
+            annotate_frame(resize_frame(top_bgr, width, height), "top"),
+            annotate_frame(resize_frame(left_bgr, width, height), "left_wrist"),
+            annotate_frame(resize_frame(right_bgr, width, height), "right_wrist"),
+            annotate_frame(resize_frame(bottom_bgr, width, height), "bottom"),
+        ]
     canvas = np.hstack(panels)
     cv2.rectangle(canvas, (0, height - 44), (360, height), (30, 30, 30), thickness=-1)
     cv2.putText(
@@ -221,11 +231,12 @@ def build_observation(
     bottom_bgr: np.ndarray,
     prompt: str,
     image_size: int,
+    single_arm_right: bool = False,
 ) -> dict:
     """构建策略观察数据字典
     
     Args:
-        state: 机器人关节状态，形状应为(14,)
+        state: 机器人关节状态，双臂模式为(14,)，右臂单臂模式为(7,)
         top_bgr: 顶部摄像头BGR图像
         left_bgr: 左腕摄像头BGR图像
         right_bgr: 右腕摄像头BGR图像
@@ -236,6 +247,19 @@ def build_observation(
     Returns:
         包含状态、图像和提示词的观察字典
     """
+    if single_arm_right:
+        if state.shape != (7,):
+            raise ValueError(f"单臂模式期望状态形状(7,)，实际得到{state.shape}")
+        return {
+            "state": state.astype(np.float32),
+            "images": {
+                "cam_high": bgr_to_policy_image(top_bgr, image_size),
+                "cam_low": bgr_to_policy_image(bottom_bgr, image_size),
+                "cam_right_wrist": bgr_to_policy_image(right_bgr, image_size),
+            },
+            "prompt": prompt,
+        }
+
     if state.shape != (14,):
         raise ValueError(f"期望状态形状(14,)，实际得到{state.shape}")
 
@@ -275,15 +299,19 @@ class LocalInferenceRunner:
         self._chunk_predictions: list[dict[str, object]] = []
         self._global_action_step = 0
         self._worker_exception: BaseException | None = None
+        self._action_dim = 7 if args.single_arm_right else 14
+        self._left_lock_state: np.ndarray | None = None
         self._print_and_log(f"日志文件: {self.log_path}")
         self.logger.info(
-            "运行参数: host=%s port=%s robot_host=%s robot_port=%s control_freq=%.3f dry_run=%s replan_steps=%s warmup_steps=%s image_size=%s debug_dump=%s show_img=%s smooth_max_step=%.4f smooth_min_substeps=%s interp_target_hz=%.1f joint_ema_alpha=%.3f max_joint_delta=%.4f gripper_deadband=%.4f gripper_alpha=%.3f gripper_open_threshold=%.3f gripper_close_threshold=%.3f gripper_close_confirm_frames=%s gripper_open_confirm_frames=%s verbose_action_log=%s temporal_agg=%s temporal_agg_decay=%.4f",
+            "运行参数: host=%s port=%s robot_host=%s robot_port=%s control_freq=%.3f dry_run=%s single_arm_right=%s raw_action_pass_through=%s replan_steps=%s warmup_steps=%s image_size=%s debug_dump=%s show_img=%s smooth_max_step=%.4f smooth_min_substeps=%s interp_target_hz=%.1f joint_ema_alpha=%.3f max_joint_delta=%.4f gripper_deadband=%.4f gripper_alpha=%.3f gripper_open_threshold=%.3f gripper_close_threshold=%.3f gripper_close_confirm_frames=%s gripper_open_confirm_frames=%s verbose_action_log=%s temporal_agg=%s temporal_agg_decay=%.4f",
             args.host,
             args.port,
             args.robot_host,
             args.robot_port,
             args.control_freq,
             args.dry_run,
+            args.single_arm_right,
+            args.raw_action_pass_through,
             args.replan_steps,
             args.warmup_steps,
             args.image_size,
@@ -328,7 +356,7 @@ class LocalInferenceRunner:
             speed_scale=args.speed_scale,
             frame_sleep=args.frame_sleep,
             action_delay=args.action_delay,
-            smooth_execute=True,
+            smooth_execute=not args.raw_action_pass_through,
             smooth_max_step=args.smooth_max_step,
             smooth_min_substeps=args.smooth_min_substeps,
             interp_target_hz=args.interp_target_hz,
@@ -343,6 +371,7 @@ class LocalInferenceRunner:
             verbose_action_log=args.verbose_action_log,
             skip_init=args.skip_init,
             dry_run=args.dry_run,
+            raw_action_pass_through=args.raw_action_pass_through,
         )
         # 创建动作播放器
         self.player = RobotActionPlayer(self.controller, bridge_args)
@@ -453,6 +482,7 @@ class LocalInferenceRunner:
                     width=self.args.display_width,
                     height=self.args.display_height,
                     fps=fps,
+                    single_arm_right=self.args.single_arm_right,
                 )
                 cv2.imshow(WINDOW_NAME, canvas)
                 key = cv2.waitKey(1) & 0xFF
@@ -520,8 +550,8 @@ class LocalInferenceRunner:
             raise KeyError(f"未找到 request_id={request_id} 对应的 start_step")
 
         action_chunk = np.asarray(result["actions"], dtype=np.float64)
-        if action_chunk.ndim != 2 or action_chunk.shape[1] != 14:
-            raise ValueError(f"期望动作形状[T, 14]，实际得到{action_chunk.shape}")
+        if action_chunk.ndim != 2 or action_chunk.shape[1] != self._action_dim:
+            raise ValueError(f"期望动作形状[T, {self._action_dim}]，实际得到{action_chunk.shape}")
 
         prediction = {
             "request_id": request_id,
@@ -568,9 +598,32 @@ class LocalInferenceRunner:
         fused_action = (actions_for_step * exp_weights[:, None]).sum(axis=0)
         # Grippers behave more like latch commands than arm joints; using the newest value
         # avoids open/close oscillation caused by averaging different prediction chunks.
-        fused_action[6] = actions_for_step[-1, 6]
-        fused_action[13] = actions_for_step[-1, 13]
+        if self._action_dim == 7:
+            fused_action[6] = actions_for_step[-1, 6]
+        else:
+            fused_action[6] = actions_for_step[-1, 6]
+            fused_action[13] = actions_for_step[-1, 13]
         return fused_action.astype(np.float64)
+
+    def _expand_action_for_playback(self, action: np.ndarray) -> np.ndarray:
+        if self._action_dim != 7:
+            return np.asarray(action, dtype=np.float64)
+
+        right_action = np.asarray(action, dtype=np.float64)
+        if right_action.shape != (7,):
+            raise ValueError(f"单臂模式期望动作形状(7,)，实际得到{right_action.shape}")
+
+        if self._left_lock_state is None:
+            if self.controller is None:
+                self._left_lock_state = np.zeros((7,), dtype=np.float64)
+            else:
+                current = self.controller.get_current_joints()
+                self._left_lock_state = np.asarray(current, dtype=np.float64)[:7].copy()
+
+        full_action = np.zeros((14,), dtype=np.float64)
+        full_action[:7] = self._left_lock_state
+        full_action[7:14] = right_action
+        return full_action
 
     def _play_action_chunk_with_prefetch(
         self,
@@ -619,7 +672,8 @@ class LocalInferenceRunner:
 
             fused_action = self._compute_temporal_agg_action(current_step, execute_chunk[idx])
 
-            self.player.play(fused_action[None, :])
+            play_action = self._expand_action_for_playback(fused_action)
+            self.player.play(play_action[None, :])
             self._global_action_step += 1
             self._cleanup_predictions()
 
@@ -678,19 +732,30 @@ class LocalInferenceRunner:
 
         # 获取机器人状态（如果是干跑模式则用零向量）
         if self.controller is None:
-            state = np.zeros((14,), dtype=np.float32)
+            state = np.zeros((7,), dtype=np.float32) if self.args.single_arm_right else np.zeros((14,), dtype=np.float32)
         else:
-            state = self.controller.get_current_joints()
-            if state is None:
+            full_state = self.controller.get_current_joints()
+            if full_state is None:
                 self.logger.error("获取观测失败: 当前机器人状态为空")
                 raise RuntimeError("当前机器人状态为空")
-            state = np.asarray(state, dtype=np.float32).copy()
+            full_state = np.asarray(full_state, dtype=np.float32).copy()
+
+            if self.args.single_arm_right:
+                if self._left_lock_state is None:
+                    self._left_lock_state = full_state[:7].astype(np.float64).copy()
+                state = full_state[7:14].copy()
+            else:
+                state = full_state
+
             # Match the old ACT script: for grippers, feed back the last commanded value
             # instead of delayed/mechanically quantized hardware feedback.
             player_last_action = self.player.get_last_commanded_action()
             if player_last_action is not None:
-                state[6] = float(np.clip(player_last_action[6], 0.0, 1.0))
-                state[13] = float(np.clip(player_last_action[13], 0.0, 1.0))
+                if self.args.single_arm_right:
+                    state[6] = float(np.clip(player_last_action[13], 0.0, 1.0))
+                else:
+                    state[6] = float(np.clip(player_last_action[6], 0.0, 1.0))
+                    state[13] = float(np.clip(player_last_action[13], 0.0, 1.0))
 
         # 解包摄像头帧
         top_bgr, left_bgr, right_bgr, bottom_bgr = frames
@@ -711,6 +776,7 @@ class LocalInferenceRunner:
             bottom_bgr=bottom_bgr,
             prompt=self.args.prompt,
             image_size=self.args.image_size,
+            single_arm_right=self.args.single_arm_right,
         )
 
     def warmup(self) -> None:

@@ -10,6 +10,7 @@ from typing import Any, Literal, Protocol, TypeAlias
 
 import etils.epath as epath
 import flax.nnx as nnx
+import numpy as np
 from typing_extensions import override
 import tyro
 
@@ -344,6 +345,63 @@ class LeRobotSnackAlohaDataConfig(LeRobotAlohaDataConfig):
             ]
         )
     )
+
+
+@dataclasses.dataclass(frozen=True)
+class LeRobotSnackRightArmDataConfig(LeRobotAlohaDataConfig):
+    # Single-arm data no longer matches Aloha dual-arm 14-dim kinematics conversion.
+    adapt_to_pi: bool = False
+
+    repack_transforms: tyro.conf.Suppress[_transforms.Group] = dataclasses.field(
+        default=_transforms.Group(
+            inputs=[
+                _transforms.RepackTransform(
+                    {
+                        "images": {
+                            "cam_high": "observation.images.cam_high",
+                            "cam_low": "observation.images.cam_bottom",
+                            "cam_right_wrist": "observation.images.cam_right_wrist",
+                        },
+                        "state": "observation.state",
+                        "actions": "action",
+                    }
+                )
+            ]
+        )
+    )
+
+    @override
+    def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig) -> DataConfig:
+        @dataclasses.dataclass(frozen=True)
+        class _RightArmOutputs(_transforms.DataTransformFn):
+            """Inference-time output transform: keep only right-arm 7-dim action."""
+
+            def __call__(self, data: dict) -> dict:
+                actions = np.asarray(data["actions"])
+                data["actions"] = actions[:, :7]
+                return data
+
+        data_transforms = _transforms.Group(
+            inputs=[aloha_policy.AlohaInputs(adapt_to_pi=self.adapt_to_pi)],
+            outputs=[_RightArmOutputs()],
+        )
+        if self.use_delta_joint_actions:
+            # Single-arm action: 6 joints use delta, 1 gripper remains absolute.
+            delta_action_mask = _transforms.make_bool_mask(6, -1)
+            data_transforms = data_transforms.push(
+                inputs=[_transforms.DeltaActions(delta_action_mask)],
+                outputs=[_transforms.AbsoluteActions(delta_action_mask)],
+            )
+
+        model_transforms = ModelTransformFactory(default_prompt=self.default_prompt)(model_config)
+
+        return dataclasses.replace(
+            self.create_base_config(assets_dirs, model_config),
+            repack_transforms=self.repack_transforms,
+            data_transforms=data_transforms,
+            model_transforms=model_transforms,
+            action_sequence_keys=self.action_sequence_keys,
+        )
 
 
 @dataclasses.dataclass(frozen=True)
@@ -778,6 +836,66 @@ _CONFIGS = [
         batch_size=1,
         num_workers=5,
         num_train_steps=200000,
+        log_interval=10,
+        eval_interval=200,
+        eval_batches=20,
+        save_interval=5000,
+        checkpoint_base_dir="/data2/chaijin/checkpoints",
+        ema_decay=None,
+        wandb_enabled=False,
+    ),
+    TrainConfig(
+        name="xtrainer_rightarm_3camera",
+        model=pi0_config.Pi0Config(
+            pi05=True,
+            paligemma_variant="gemma_2b_lora",
+            action_expert_variant="gemma_300m_lora",
+            image_keys=(
+                "base_0_rgb",
+                "base_1_rgb",
+                "right_wrist_0_rgb",
+            ),
+        ),
+        data=LeRobotSnackRightArmDataConfig(
+            repo_id="/data2/chaijin/lerobot_v2.1_data/grab_kebike_rightarm",
+            assets=AssetsConfig(
+                assets_dir="/data2/chaijin/lerobot_v2.1_data",
+                asset_id="grab_kebike_rightarm",
+            ),
+            dataset_split="train",
+            validation_ratio=0.1,
+            split_seed=42,
+            base_config=DataConfig(prompt_from_task=True),
+            default_prompt="from snack cabinet grab red kebike into the yellow desk with right hand",
+        ),
+        val_data=LeRobotSnackRightArmDataConfig(
+            repo_id="/data2/chaijin/lerobot_v2.1_data/grab_kebike_rightarm",
+            assets=AssetsConfig(
+                assets_dir="/data2/chaijin/lerobot_v2.1_data",
+                asset_id="grab_kebike_rightarm",
+            ),
+            dataset_split="val",
+            validation_ratio=0.1,
+            split_seed=42,
+            base_config=DataConfig(prompt_from_task=True),
+            default_prompt="from snack cabinet grab red kebike into the yellow desk with right hand",
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader(
+            "gs://openpi-assets/checkpoints/pi05_base/params"
+        ),
+        freeze_filter=pi0_config.Pi0Config(
+            pi05=True,
+            paligemma_variant="gemma_2b_lora",
+            action_expert_variant="gemma_300m_lora",
+            image_keys=(
+                "base_0_rgb",
+                "base_1_rgb",
+                "right_wrist_0_rgb",
+            ),
+        ).get_freeze_filter(),
+        batch_size=3,
+        num_workers=5,
+        num_train_steps=100000,
         log_interval=10,
         eval_interval=200,
         eval_batches=20,

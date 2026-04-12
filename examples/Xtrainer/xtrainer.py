@@ -303,6 +303,7 @@ class BridgeArgs:
     verbose_action_log: bool = False
     skip_init: bool = False
     dry_run: bool = False
+    raw_action_pass_through: bool = False
 
     # The dimensions of actions under act_command need to match this
     joint_names: Tuple[str, ...] = (
@@ -409,6 +410,11 @@ class RobotActionPlayer:
     def _apply_action_postprocess(self, action: np.ndarray) -> np.ndarray:
         """Smooth and clamp commands before sending them to the robot."""
         processed = np.asarray(action, dtype=np.float64).copy()
+
+        # Raw pass-through mode: keep action almost untouched before forwarding.
+        if self.args.raw_action_pass_through:
+            self._last_commanded_action = processed.copy()
+            return processed
 
         if self._last_commanded_action is None:
             if self.controller is not None:

@@ -2084,3 +2084,124 @@ python scripts/plot_training_metrics.py \
 3. dashboard 总览图
 4. JSON 总结
 5. Markdown 结论报告
+
+---
+
+## 八、单臂三摄像头完整命令链路
+
+这一节对应新增的单臂方案：
+
+1. 数据转换脚本：`examples/Xtrainer/convert_hdf5_to_lerobot_single_arm.py`
+2. 训练配置：`xtrainer_rightarm_3camera`
+3. 推理模式：`--single-arm-right`
+
+### 1. 单臂数据转换
+
+```bash
+cd /home/chaijin/openpi
+source .venv/bin/activate
+
+python examples/Xtrainer/convert_hdf5_to_lerobot_single_arm.py \
+  --input_dir /data2/chaijin/Xtrainer_data/grab_kebike \
+  --output_root /data2/chaijin/lerobot_v2.1_data \
+  --repo_id grab_kebike_rightarm \
+  --task "from snack cabinet grab red kebike into the yellow desk with right hand"
+```
+
+转换后目标目录：
+
+```text
+/data2/chaijin/lerobot_v2.1_data/grab_kebike_rightarm
+```
+
+### 2. 单臂计算 norm_stats
+
+```bash
+cd /home/chaijin/openpi
+source .venv/bin/activate
+
+export CUDA_VISIBLE_DEVICES=0
+python scripts/compute_norm_stats.py --config-name xtrainer_rightarm_3camera
+```
+
+### 3. 单臂训练（3卡推荐）
+
+```bash
+cd /home/chaijin/openpi
+source .venv/bin/activate
+
+export CUDA_VISIBLE_DEVICES=0,1,2
+export JAX_PLATFORMS=cuda
+export XLA_PYTHON_CLIENT_PREALLOCATE=false
+
+python scripts/train.py xtrainer_rightarm_3camera \
+  --exp_name xtrainer_rightarm_3camera_run1 \
+  --batch-size 6 \
+  --num-workers 6 \
+  --num-train-steps 50000 \
+  --save-interval 1000 \
+  --keep-period 5000 \
+  --eval-interval 500 \
+  --eval-batches 20 \
+  --log-interval 20 \
+  --lr-schedule.warmup-steps 2000 \
+  --lr-schedule.peak-lr 1.5e-5 \
+  --lr-schedule.decay-steps 50000 \
+  --lr-schedule.decay-lr 1e-6
+```
+
+### 4. 单臂服务端启动
+
+```bash
+cd /home/chaijin/openpi
+source .venv/bin/activate
+
+CUDA_VISIBLE_DEVICES=0 python scripts/serve_policy.py \
+  --port 8000 \
+  --default_prompt "from snack cabinet grab red kebike into the yellow desk with right hand" \
+  policy:checkpoint \
+  --policy.config xtrainer_rightarm_3camera \
+  --policy.dir /data2/chaijin/checkpoints/xtrainer_rightarm_3camera/xtrainer_rightarm_3camera_run1/<step>
+```
+
+### 5. 单臂推理客户端（真实机器人）
+
+```bash
+cd /home/chaijin/openpi
+source .venv/bin/activate
+
+python examples/Xtrainer/inference_xtrainer.py \
+  --host 127.0.0.1 \
+  --port 8000 \
+  --single-arm-right \
+  --robot-host 127.0.0.1 \
+  --robot-port 6001 \
+  --control-freq 20 \
+  --speed-scale 1.4 \
+  --replan-steps 10 \
+  --smooth-max-step 0.0015 \
+  --smooth-min-substeps 2 \
+  --interp-target-hz 0 \
+  --show-img
+```
+
+### 6. 单臂 dry-run 联调（不下发机器人）
+
+```bash
+cd /home/chaijin/openpi
+source .venv/bin/activate
+
+python examples/Xtrainer/inference_xtrainer.py \
+  --host 127.0.0.1 \
+  --port 8000 \
+  --single-arm-right \
+  --dry-run \
+  --debug-dump \
+  --show-img
+```
+
+### 7. 单臂模式行为说明
+
+1. 观测输入：仅右臂 7 维状态 + 三路图像（top、bottom、right_wrist）
+2. 左腕相机：不回传给策略，不显示在视频拼接窗口
+3. 动作输出：策略输出右臂 7 维；执行前扩展成 14 维，左臂使用锁定值保持不动
