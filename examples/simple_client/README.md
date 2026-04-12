@@ -1,29 +1,29 @@
-# Simple Client
+# Simple Client（简单客户端）
 
-A minimal client that sends observations to the server and prints the inference rate.
+一个最小化的客户端，用于向服务器发送观测数据并打印推理速率。
 
-You can specify which runtime environment to use using the `--env` flag. You can see the available options by running:
+您可以通过 `--env` 参数指定运行时环境。可以通过运行以下命令查看可用选项：
 
 ```bash
 uv run examples/simple_client/main.py --help
 ```
 
-## With Docker
+## 使用 Docker 运行
 
 ```bash
 export SERVER_ARGS="--env ALOHA_SIM"
 docker compose -f examples/simple_client/compose.yml up --build
 ```
 
-## Without Docker
+## 不使用 Docker 运行
 
-Terminal window 1:
+终端窗口 1：
 
 ```bash
 uv run examples/simple_client/main.py --env DROID
 ```
 
-Terminal window 2:
+终端窗口 2：
 
 ```bash
 uv run scripts/serve_policy.py --env DROID

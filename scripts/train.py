@@ -22,6 +22,7 @@ import openpi.shared.nnx_utils as nnx_utils
 import openpi.training.checkpoints as _checkpoints
 import openpi.training.config as _config
 import openpi.training.data_loader as _data_loader
+import openpi.training.metrics as _metrics
 import openpi.training.optimizer as _optimizer
 import openpi.training.sharding as sharding
 import openpi.training.utils as training_utils
@@ -191,6 +192,22 @@ def train_step(
     return new_state, info
 
 
+@at.typecheck
+def eval_step(
+    config: _config.TrainConfig,
+    rng: at.KeyArrayLike,
+    state: training_utils.TrainState,
+    batch: tuple[_model.Observation, _model.Actions],
+) -> dict[str, at.Array]:
+    model = nnx.merge(state.model_def, state.params)
+    model.eval()
+
+    eval_rng = jax.random.fold_in(rng, state.step)
+    observation, actions = batch
+    chunked_loss = model.compute_loss(eval_rng, observation, actions, train=False)
+    return {"val_loss": jnp.mean(chunked_loss)}
+
+
 def main(config: _config.TrainConfig):
     init_logging()
     logging.info(f"Running on: {platform.node()}")
@@ -215,6 +232,7 @@ def main(config: _config.TrainConfig):
         overwrite=config.overwrite,
         resume=config.resume,
     )
+    metrics_writer = _metrics.MetricsWriter(config.checkpoint_dir / "metrics" / "metrics.csv")
     init_wandb(config, resuming=resuming, enabled=config.wandb_enabled)
 
     data_loader = _data_loader.create_data_loader(
@@ -233,6 +251,18 @@ def main(config: _config.TrainConfig):
     ]
     wandb.log({"camera_views": images_to_log}, step=0)
 
+    val_loader = None
+    if config.val_data is not None and config.eval_interval is not None:
+        val_config = dataclasses.replace(config, data=config.val_data)
+        val_loader = _data_loader.create_data_loader(
+            val_config,
+            sharding=data_sharding,
+            shuffle=False,
+            num_batches=config.eval_batches,
+        )
+        val_batch = next(iter(val_loader))
+        logging.info(f"Initialized validation data loader:\n{training_utils.array_tree_to_info(val_batch)}")
+
     train_state, train_state_sharding = init_train_state(config, init_rng, mesh, resume=resuming)
     jax.block_until_ready(train_state)
     logging.info(f"Initialized train state:\n{training_utils.array_tree_to_info(train_state.params)}")
@@ -246,6 +276,13 @@ def main(config: _config.TrainConfig):
         out_shardings=(train_state_sharding, replicated_sharding),
         donate_argnums=(1,),
     )
+    peval_step = None
+    if val_loader is not None:
+        peval_step = jax.jit(
+            functools.partial(eval_step, config),
+            in_shardings=(replicated_sharding, train_state_sharding, data_sharding),
+            out_shardings=replicated_sharding,
+        )
 
     start_step = int(train_state.step)
     pbar = tqdm.tqdm(
@@ -266,7 +303,23 @@ def main(config: _config.TrainConfig):
             info_str = ", ".join(f"{k}={v:.4f}" for k, v in reduced_info.items())
             pbar.write(f"Step {step}: {info_str}")
             wandb.log(reduced_info, step=step)
+            metrics_writer.write(step=step, split="train", metrics=reduced_info)
             infos = []
+
+        if val_loader is not None and peval_step is not None and step % config.eval_interval == 0:
+            val_infos = []
+            for val_batch in val_loader:
+                with sharding.set_mesh(mesh):
+                    val_info = peval_step(train_rng, train_state, val_batch)
+                val_infos.append(val_info)
+
+            stacked_val_infos = common_utils.stack_forest(val_infos)
+            reduced_val_info = jax.device_get(jax.tree.map(jnp.mean, stacked_val_infos))
+            val_info_str = ", ".join(f"{k}={v:.4f}" for k, v in reduced_val_info.items())
+            pbar.write(f"Step {step}: {val_info_str}")
+            wandb.log(reduced_val_info, step=step)
+            metrics_writer.write(step=step, split="val", metrics=reduced_val_info)
+
         batch = next(data_iter)
 
         if (step % config.save_interval == 0 and step > start_step) or step == config.num_train_steps - 1:
@@ -274,6 +327,16 @@ def main(config: _config.TrainConfig):
 
     logging.info("Waiting for checkpoint manager to finish")
     checkpoint_manager.wait_until_finished()
+
+    try:
+        generated_files = _metrics.generate_metric_plots(
+            metrics_writer.output_path,
+            config.checkpoint_dir / "plots",
+        )
+        if generated_files:
+            logging.info("Generated training plots under %s", config.checkpoint_dir / "plots")
+    except Exception as exc:  # noqa: BLE001
+        logging.warning("Failed to auto-generate training plots: %s", exc)
 
 
 if __name__ == "__main__":

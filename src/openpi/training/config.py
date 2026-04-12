@@ -90,6 +90,17 @@ class DataConfig:
     # If true, will use the LeRobot dataset task to define the prompt.
     prompt_from_task: bool = False
 
+    # Dataset split selection for LeRobot datasets.
+    dataset_split: Literal["all", "train", "val"] = "all"
+    # Validation set ratio used when dataset_split is "train" or "val".
+    validation_ratio: float = 0.1
+    # Random seed used to deterministically partition episodes into train/val subsets.
+    split_seed: int = 42
+    # Optional explicit list of episode indices to load. If provided, this takes precedence over dataset_split.
+    episode_indices: Sequence[int] | None = None
+    # Optional path to a JSON file containing fixed episode indices or train/val split definitions.
+    episode_indices_path: str | None = None
+
     # Only used for RLDS data loader (ie currently only used for DROID).
     rlds_data_dir: str | None = None
     # Action space for DROID dataset.
@@ -169,6 +180,16 @@ class DataConfigFactory(abc.ABC):
     repo_id: str = tyro.MISSING
     # Determines how the assets will be loaded.
     assets: AssetsConfig = dataclasses.field(default_factory=AssetsConfig)
+    # Dataset split selection for LeRobot datasets.
+    dataset_split: Literal["all", "train", "val"] = "all"
+    # Validation set ratio used when dataset_split is "train" or "val".
+    validation_ratio: float = 0.1
+    # Random seed used to deterministically partition episodes into train/val subsets.
+    split_seed: int = 42
+    # Optional explicit list of episode indices to load. If provided, this takes precedence over dataset_split.
+    episode_indices: Sequence[int] = ()
+    # Optional path to a JSON file containing fixed episode indices or train/val split definitions.
+    episode_indices_path: str | None = None
     # Base config that will be updated by the factory.
     base_config: tyro.conf.Suppress[DataConfig | None] = None
 
@@ -185,6 +206,11 @@ class DataConfigFactory(abc.ABC):
             asset_id=asset_id,
             norm_stats=self._load_norm_stats(epath.Path(self.assets.assets_dir or assets_dirs), asset_id),
             use_quantile_norm=model_config.model_type != ModelType.PI0,
+            dataset_split=self.dataset_split,
+            validation_ratio=self.validation_ratio,
+            split_seed=self.split_seed,
+            episode_indices=self.episode_indices or None,
+            episode_indices_path=self.episode_indices_path,
         )
 
     def _load_norm_stats(self, assets_dir: epath.Path, asset_id: str | None) -> dict[str, _transforms.NormStats] | None:
@@ -276,6 +302,48 @@ class LeRobotAlohaDataConfig(DataConfigFactory):
             model_transforms=model_transforms,
             action_sequence_keys=self.action_sequence_keys,
         )
+
+@dataclasses.dataclass(frozen=True)
+class LeRobotLeshiAlohaDataConfig(LeRobotAlohaDataConfig):
+    repack_transforms: tyro.conf.Suppress[_transforms.Group] = dataclasses.field(
+        default=_transforms.Group(
+            inputs=[
+                _transforms.RepackTransform(
+                    {
+                        "images": {
+                            "cam_high": "observation.images.cam_high",
+                            "cam_left_wrist": "observation.images.cam_left_wrist",
+                            "cam_right_wrist": "observation.images.cam_right_wrist",
+                        },
+                        "state": "observation.state",
+                        "actions": "action",
+                    }
+                )
+            ]
+        )
+    )
+
+
+@dataclasses.dataclass(frozen=True)
+class LeRobotSnackAlohaDataConfig(LeRobotAlohaDataConfig):
+    repack_transforms: tyro.conf.Suppress[_transforms.Group] = dataclasses.field(
+        default=_transforms.Group(
+            inputs=[
+                _transforms.RepackTransform(
+                    {
+                        "images": {
+                            "cam_high": "observation.images.cam_high",
+                            "cam_low": "observation.images.cam_bottom",
+                            "cam_left_wrist": "observation.images.cam_left_wrist",
+                            "cam_right_wrist": "observation.images.cam_right_wrist",
+                        },
+                        "state": "observation.state",
+                        "actions": "action",
+                    }
+                )
+            ]
+        )
+    )
 
 
 @dataclasses.dataclass(frozen=True)
@@ -494,6 +562,8 @@ class TrainConfig:
 
     # Determines the data to be trained on.
     data: DataConfigFactory = dataclasses.field(default_factory=FakeDataConfig)
+    # Optional validation data configuration. If set, train.py can evaluate on this dataset during training.
+    val_data: DataConfigFactory | None = None
 
     # Base directory for config assets (e.g., norm stats).
     assets_base_dir: str = "./assets"
@@ -512,6 +582,10 @@ class TrainConfig:
 
     # How often (in steps) to log training metrics.
     log_interval: int = 100
+    # How often (in steps) to evaluate validation loss. If None, validation is disabled.
+    eval_interval: int | None = None
+    # Number of validation batches to average for each evaluation pass.
+    eval_batches: int = 20
     # How often (in steps) to save checkpoints.
     save_interval: int = 1000
     # If set, any existing checkpoints matching step % keep_period == 0 will not be deleted.
@@ -554,6 +628,10 @@ class TrainConfig:
     def __post_init__(self) -> None:
         if self.resume and self.overwrite:
             raise ValueError("Cannot resume and overwrite at the same time.")
+        if self.eval_interval is not None and self.eval_interval <= 0:
+            raise ValueError("eval_interval must be > 0 when validation is enabled.")
+        if self.eval_batches <= 0:
+            raise ValueError("eval_batches must be > 0.")
 
 
 # Use `get_config` if you need to get a config by name in your code.
@@ -569,6 +647,147 @@ _CONFIGS = [
         ),
         policy_metadata={"reset_pose": [0, -1.5, 1.5, 0, 0, 0]},
     ),
+    TrainConfig(
+        name="pi05_leshi_lora",
+        model=pi0_config.Pi0Config(
+            pi05=True,
+            paligemma_variant="gemma_2b_lora",
+            action_expert_variant="gemma_300m_lora",
+        ),
+        data=LeRobotLeshiAlohaDataConfig(
+            repo_id="/home/chaijin/dataset/get_leshi_green_lerobot",
+            assets=AssetsConfig(
+                assets_dir="/home/chaijin/dataset",
+                asset_id="get_leshi_green_lerobot",
+            ),
+            base_config=DataConfig(prompt_from_task=True),
+            default_prompt="pick up the green object",
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader(
+            "gs://openpi-assets/checkpoints/pi05_base/params"
+        ),
+        freeze_filter=pi0_config.Pi0Config(
+            pi05=True,
+            paligemma_variant="gemma_2b_lora",
+            action_expert_variant="gemma_300m_lora",
+        ).get_freeze_filter(),
+        batch_size=1,
+        num_workers=0,
+        num_train_steps=20000,
+        log_interval=10,
+        save_interval=2000,
+        ema_decay=None,
+        wandb_enabled=False,
+    ),
+    TrainConfig(
+        name="pi05_snack_lora_4cam",
+        model=pi0_config.Pi0Config(
+            pi05=True,
+            paligemma_variant="gemma_2b_lora",
+            action_expert_variant="gemma_300m_lora",
+            image_keys=(
+                "base_0_rgb",
+                "base_1_rgb",
+                "left_wrist_0_rgb",
+                "right_wrist_0_rgb",
+            ),
+        ),
+        data=LeRobotSnackAlohaDataConfig(
+            repo_id="/data2/chaijin/lerobot_v2.1_data/grab_kebike",
+            assets=AssetsConfig(
+                assets_dir="/data2/chaijin/lerobot_v2.1_data",
+                asset_id="grab_kebike",
+            ),
+            base_config=DataConfig(prompt_from_task=True),
+            default_prompt="from snack cabinet grab red kebike into the yellow desk with right hand",
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader(
+            "gs://openpi-assets/checkpoints/pi05_base/params"
+        ),
+        freeze_filter=pi0_config.Pi0Config(
+            pi05=True,
+            paligemma_variant="gemma_2b_lora",
+            action_expert_variant="gemma_300m_lora",
+            image_keys=(
+                "base_0_rgb",
+                "base_1_rgb",
+                "left_wrist_0_rgb",
+                "right_wrist_0_rgb",
+            ),
+        ).get_freeze_filter(),
+        batch_size=1,
+        num_workers=0,
+        num_train_steps=200000,
+        log_interval=10,
+        save_interval=5000,
+        checkpoint_base_dir="/data2/chaijin/checkpoints",
+        ema_decay=None,
+        wandb_enabled=False,
+    ),
+    TrainConfig(
+        name="xtrainer_4camera",
+        model=pi0_config.Pi0Config(
+            pi05=True,
+            paligemma_variant="gemma_2b_lora",
+            action_expert_variant="gemma_300m_lora",
+            image_keys=(
+                "base_0_rgb",
+                "base_1_rgb",
+                "left_wrist_0_rgb",
+                "right_wrist_0_rgb",
+            ),
+        ),
+        data=LeRobotSnackAlohaDataConfig(
+            repo_id="/data2/chaijin/lerobot_v2.1_data/grab_kebike",
+            assets=AssetsConfig(
+                assets_dir="/data2/chaijin/lerobot_v2.1_data",
+                asset_id="grab_kebike",
+            ),
+            dataset_split="train",
+            validation_ratio=0.1,
+            split_seed=42,
+            base_config=DataConfig(prompt_from_task=True),
+            default_prompt="from snack cabinet grab red kebike into the yellow desk with right hand",
+        ),
+        val_data=LeRobotSnackAlohaDataConfig(
+            repo_id="/data2/chaijin/lerobot_v2.1_data/grab_kebike",
+            assets=AssetsConfig(
+                assets_dir="/data2/chaijin/lerobot_v2.1_data",
+                asset_id="grab_kebike",
+            ),
+            dataset_split="val",
+            validation_ratio=0.1,
+            split_seed=42,
+            base_config=DataConfig(prompt_from_task=True),
+            default_prompt="from snack cabinet grab red kebike into the yellow desk with right hand",
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader(
+            "gs://openpi-assets/checkpoints/pi05_base/params"
+        ),
+        freeze_filter=pi0_config.Pi0Config(
+            pi05=True,
+            paligemma_variant="gemma_2b_lora",
+            action_expert_variant="gemma_300m_lora",
+            image_keys=(
+                "base_0_rgb",
+                "base_1_rgb",
+                "left_wrist_0_rgb",
+                "right_wrist_0_rgb",
+            ),
+        ).get_freeze_filter(),
+        batch_size=1,
+        num_workers=5,
+        num_train_steps=200000,
+        log_interval=10,
+        eval_interval=200,
+        eval_batches=20,
+        save_interval=5000,
+        checkpoint_base_dir="/data2/chaijin/checkpoints",
+        ema_decay=None,
+        wandb_enabled=False,
+    ),
+
+
     TrainConfig(
         name="pi05_aloha",
         model=pi0_config.Pi0Config(pi05=True),

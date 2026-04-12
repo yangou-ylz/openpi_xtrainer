@@ -1,3 +1,4 @@
+import json
 from collections.abc import Iterator, Sequence
 import logging
 import multiprocessing
@@ -127,6 +128,110 @@ class FakeDataset(Dataset):
         return self._num_samples
 
 
+def _get_total_episodes(dataset_meta) -> int:
+    if hasattr(dataset_meta, "total_episodes"):
+        return int(dataset_meta.total_episodes)
+    if hasattr(dataset_meta, "info") and "total_episodes" in dataset_meta.info:
+        return int(dataset_meta.info["total_episodes"])
+    raise ValueError("Could not determine total_episodes from LeRobot dataset metadata.")
+
+
+def _expand_episode_data_index_for_subset(dataset, total_episodes: int) -> None:
+    if getattr(dataset, "episodes", None) is None:
+        return
+
+    selected_episodes = list(dataset.episodes)
+    current_index = dataset.episode_data_index
+    if len(current_index["from"]) == total_episodes:
+        return
+
+    expanded_from = torch.zeros(total_episodes, dtype=current_index["from"].dtype)
+    expanded_to = torch.zeros(total_episodes, dtype=current_index["to"].dtype)
+
+    for local_index, episode_index in enumerate(selected_episodes):
+        expanded_from[episode_index] = current_index["from"][local_index]
+        expanded_to[episode_index] = current_index["to"][local_index]
+
+    dataset.episode_data_index = {
+        "from": expanded_from,
+        "to": expanded_to,
+    }
+    logging.info(
+        "Expanded episode_data_index from %d subset entries to %d global entries for LeRobot subset access",
+        len(selected_episodes),
+        total_episodes,
+    )
+
+
+def _load_episode_indices_from_path(data_config: _config.DataConfig) -> list[int] | None:
+    if data_config.episode_indices_path is None:
+        return None
+
+    with open(data_config.episode_indices_path, encoding="utf-8") as file:
+        payload = json.load(file)
+
+    if isinstance(payload, list):
+        episodes = payload
+    elif isinstance(payload, dict):
+        if data_config.dataset_split == "train" and "train_episodes" in payload:
+            episodes = payload["train_episodes"]
+        elif data_config.dataset_split == "val" and "val_episodes" in payload:
+            episodes = payload["val_episodes"]
+        elif data_config.dataset_split in payload:
+            episodes = payload[data_config.dataset_split]
+        else:
+            raise ValueError(
+                f"Could not find episode list for split '{data_config.dataset_split}' in {data_config.episode_indices_path}."
+            )
+    else:
+        raise ValueError(f"Unsupported episode split JSON format: {data_config.episode_indices_path}")
+
+    episodes = sorted({int(ep) for ep in episodes})
+    logging.info("Loaded %d fixed episodes from %s", len(episodes), data_config.episode_indices_path)
+    return episodes
+
+
+def resolve_episode_subset(data_config: _config.DataConfig, dataset_meta) -> list[int] | None:
+    file_based_episodes = _load_episode_indices_from_path(data_config)
+    if file_based_episodes is not None:
+        return file_based_episodes
+
+    if data_config.episode_indices is not None:
+        episodes = sorted({int(ep) for ep in data_config.episode_indices})
+        logging.info("Using explicit episode subset with %d episodes", len(episodes))
+        return episodes
+
+    if data_config.dataset_split == "all":
+        return None
+
+    if not 0.0 < data_config.validation_ratio < 1.0:
+        raise ValueError("validation_ratio must be in the open interval (0, 1) when using train/val splits.")
+
+    total_episodes = _get_total_episodes(dataset_meta)
+    if total_episodes < 2:
+        raise ValueError("At least 2 episodes are required to create a train/val split.")
+
+    num_val_episodes = max(1, int(round(total_episodes * data_config.validation_ratio)))
+    num_val_episodes = min(total_episodes - 1, num_val_episodes)
+
+    all_episodes = np.arange(total_episodes)
+    shuffled_episodes = np.random.default_rng(data_config.split_seed).permutation(all_episodes)
+
+    val_episodes = sorted(int(ep) for ep in shuffled_episodes[:num_val_episodes])
+    train_episodes = sorted(int(ep) for ep in shuffled_episodes[num_val_episodes:])
+
+    selected_episodes = train_episodes if data_config.dataset_split == "train" else val_episodes
+    logging.info(
+        "Resolved %s split with %d train episodes and %d val episodes (seed=%d, val_ratio=%.4f)",
+        data_config.dataset_split,
+        len(train_episodes),
+        len(val_episodes),
+        data_config.split_seed,
+        data_config.validation_ratio,
+    )
+    return selected_episodes
+
+
 def create_torch_dataset(
     data_config: _config.DataConfig, action_horizon: int, model_config: _model.BaseModelConfig
 ) -> Dataset:
@@ -138,12 +243,16 @@ def create_torch_dataset(
         return FakeDataset(model_config, num_samples=1024)
 
     dataset_meta = lerobot_dataset.LeRobotDatasetMetadata(repo_id)
+    selected_episodes = resolve_episode_subset(data_config, dataset_meta)
     dataset = lerobot_dataset.LeRobotDataset(
         data_config.repo_id,
+        episodes=selected_episodes,
         delta_timestamps={
             key: [t / dataset_meta.fps for t in range(action_horizon)] for key in data_config.action_sequence_keys
         },
     )
+    if selected_episodes is not None:
+        _expand_episode_data_index_for_subset(dataset, _get_total_episodes(dataset_meta))
 
     if data_config.prompt_from_task:
         dataset = TransformedDataset(dataset, [_transforms.PromptFromLeRobotTask(dataset_meta.tasks)])
