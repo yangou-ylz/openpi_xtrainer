@@ -2139,15 +2139,16 @@ python scripts/train.py xtrainer_rightarm_3camera \
   --batch-size 6 \
   --num-workers 6 \
   --num-train-steps 50000 \
-  --save-interval 1000 \
-  --keep-period 5000 \
+  --save-interval 2000 \
+  --keep-period 2000 \
   --eval-interval 500 \
   --eval-batches 20 \
   --log-interval 20 \
   --lr-schedule.warmup-steps 2000 \
   --lr-schedule.peak-lr 1.5e-5 \
   --lr-schedule.decay-steps 50000 \
-  --lr-schedule.decay-lr 1e-6
+  --lr-schedule.decay-lr 1e-6 \
+  --max_to_keep 10
 ```
 
 ### 4. 单臂服务端启动

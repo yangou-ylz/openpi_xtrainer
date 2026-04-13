@@ -646,6 +646,8 @@ class TrainConfig:
     eval_batches: int = 20
     # How often (in steps) to save checkpoints.
     save_interval: int = 1000
+    # Maximum number of recent checkpoints to keep.
+    max_to_keep: int = 5
     # If set, any existing checkpoints matching step % keep_period == 0 will not be deleted.
     keep_period: int | None = 5000
 
@@ -857,28 +859,28 @@ _CONFIGS = [
             ),
         ),
         data=LeRobotSnackRightArmDataConfig(
-            repo_id="/data2/chaijin/lerobot_v2.1_data/grab_kebike_rightarm",
+            repo_id="/data2/chaijin/lerobot_v2.1_data/grab_coke_100-200_rightarm",
             assets=AssetsConfig(
                 assets_dir="/data2/chaijin/lerobot_v2.1_data",
-                asset_id="grab_kebike_rightarm",
+                asset_id="grab_coke_100-200_rightarm",
             ),
             dataset_split="train",
             validation_ratio=0.1,
             split_seed=42,
             base_config=DataConfig(prompt_from_task=True),
-            default_prompt="from snack cabinet grab red kebike into the yellow desk with right hand",
+            default_prompt=" from snack cabinet grab black pepsi coke and put it into the yellow desk with right hand",
         ),
         val_data=LeRobotSnackRightArmDataConfig(
-            repo_id="/data2/chaijin/lerobot_v2.1_data/grab_kebike_rightarm",
+            repo_id="/data2/chaijin/lerobot_v2.1_data/grab_coke_100-200_rightarm",
             assets=AssetsConfig(
                 assets_dir="/data2/chaijin/lerobot_v2.1_data",
-                asset_id="grab_kebike_rightarm",
+                asset_id="grab_coke_100-200_rightarm",
             ),
             dataset_split="val",
             validation_ratio=0.1,
             split_seed=42,
             base_config=DataConfig(prompt_from_task=True),
-            default_prompt="from snack cabinet grab red kebike into the yellow desk with right hand",
+            default_prompt="from snack cabinet grab black pepsi coke and put it into the yellow desk with right hand",
         ),
         weight_loader=weight_loaders.CheckpointWeightLoader(
             "gs://openpi-assets/checkpoints/pi05_base/params"
@@ -898,7 +900,7 @@ _CONFIGS = [
         num_train_steps=100000,
         log_interval=10,
         eval_interval=200,
-        eval_batches=20,
+        eval_batches=50,
         save_interval=5000,
         checkpoint_base_dir="/data2/chaijin/checkpoints",
         ema_decay=None,

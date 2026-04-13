@@ -25,11 +25,11 @@ COMPRESS_ORDER = ["bottom", "left_wrist", "right_wrist", "top"]
 # Right arm + right gripper in the original 14-dim layout: [7:14].
 RIGHT_ARM_SLICE = slice(7, 14)
 
-DEFAULT_INPUT_DIR = "/data2/chaijin/Xtrainer_data/grab_kebike"
+DEFAULT_INPUT_DIR = "/data2/chaijin/Xtrainer_data/grab_leshi"
 DEFAULT_OUTPUT_ROOT = "/data2/chaijin/lerobot_v2.1_data"
 # Keep the same default behavior as the original script; override via --repo_id when needed.
-DEFAULT_REPO_ID = "grab_kebike"
-DEFAULT_TASK_NAME = "from snack cabinet grab red kebike into the yellow desk with right hand"
+DEFAULT_REPO_ID = "grab_leshi_rightarm"
+DEFAULT_TASK_NAME = "from snack cabinet grab green leshi chip bag and put it into the yellow desk with right hand"
 
 
 def decode_compressed_row(padded_row: np.ndarray, valid_len: int | None = None) -> np.ndarray:
