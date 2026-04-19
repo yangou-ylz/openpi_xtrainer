@@ -2159,10 +2159,10 @@ source .venv/bin/activate
 
 CUDA_VISIBLE_DEVICES=0 python scripts/serve_policy.py \
   --port 8000 \
-  --default_prompt "from snack cabinet grab red kebike into the yellow desk with right hand" \
+  --default_prompt "from snack cabinet grab green leshi chip bag and put it into the yellow desk with right hand" \
   policy:checkpoint \
-  --policy.config xtrainer_rightarm_3camera \
-  --policy.dir /data2/chaijin/checkpoints/xtrainer_rightarm_3camera/xtrainer_rightarm_3camera_run1/<step>
+  --policy.config xtrainer_rightarm_3camera_leshi \
+  --policy.dir /media/ai/TSD302/model/pi0.5/grab_leshi/80000
 ```
 
 ### 5. 单臂推理客户端（真实机器人）

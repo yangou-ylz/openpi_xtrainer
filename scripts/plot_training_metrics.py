@@ -2,8 +2,8 @@ import argparse
 
 import openpi.training.metrics as training_metrics
 
-DEFAULT_METRICS_FILE = "/data2/chaijin/checkpoints/xtrainer_rightarm_3camera/xtrainer_rightarm_3camera_run1/metrics/metrics.csv"
-DEFAULT_OUTPUT_DIR = "/data2/chaijin/checkpoints/xtrainer_rightarm_3camera/xtrainer_rightarm_3camera_run1/metrics/plots"
+DEFAULT_METRICS_FILE = "/data2/chaijin/checkpoints/xtrainer_rightarm_3camera/xtrainer_rightarm_3camera_leshi_run1/metrics/metrics.csv"
+DEFAULT_OUTPUT_DIR = "/data2/chaijin/checkpoints/xtrainer_rightarm_3camera/xtrainer_rightarm_3camera_leshi_run1/metrics/plots"
 
 
 def _parse_key_value_pairs(pairs: list[str] | None) -> dict[str, str] | None:
