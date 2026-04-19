@@ -2206,3 +2206,417 @@ python examples/Xtrainer/inference_xtrainer.py \
 1. 观测输入：仅右臂 7 维状态 + 三路图像（top、bottom、right_wrist）
 2. 左腕相机：不回传给策略，不显示在视频拼接窗口
 3. 动作输出：策略输出右臂 7 维；执行前扩展成 14 维，左臂使用锁定值保持不动
+
+---
+
+## 九、多任务单模型训练与推理（market 方案）
+
+这一节对应新增的多任务方案：
+
+1. 数据合并脚本：`examples/Xtrainer/merge_market_datasets.py`
+2. 训练配置：`xtrainer_3cam_market`
+3. 推理模式：和单臂三摄像头相同，区别是客户端通过 `--prompt` 切换任务
+
+### 为什么需要这个方案
+
+当前单任务方案的问题是：
+
+1. 每个抓取目标训练一个独立模型
+2. 部署时同一时间只能加载一个模型
+3. 切换目标需要重启服务端、重新加载参数、重新预热
+4. 每次加载耗时数十秒，无法满足连续多品类抓取需求
+
+多任务方案的目标是：
+
+1. 把多个单任务数据集合并成一个
+2. 每个 episode 保留各自的 task prompt
+3. 训练时模型同时学会多种 prompt 对应的动作
+4. 推理时客户端发送不同 prompt，模型输出对应动作
+5. 全程不需要重启服务端
+
+### 当前合并的三个数据集
+
+```text
+数据集 1：/data2/chaijin/lerobot_v2.1_data/grab_leshi_rightarm
+  task_index = 0
+  prompt = "from snack cabinet grab green leshi chip bag and put it into the yellow desk with right hand"
+  episodes = 103，frames = 33969
+
+数据集 2：/data2/chaijin/lerobot_v2.1_data/grab_kebike_rightarm
+  task_index = 1
+  prompt = "from snack cabinet grab red kebike chip and put it into the yellow desk with right hand"
+  episodes = 319，frames = 92757
+
+数据集 3：/data2/chaijin/lerobot_v2.1_data/grab_coke_100-200_rightarm
+  task_index = 2
+  prompt = "from snack cabinet grab black pepsi coke and put it into the yellow desk with right hand"
+  episodes = 107，frames = 29876
+```
+
+合并后：
+
+```text
+输出目录：/data2/chaijin/lerobot_v2.1_data/market_3task_rightarm
+总 episodes = 529
+总 frames = 156602
+总 tasks = 3
+```
+
+### 多任务训练的核心原理
+
+训练配置中的关键设置是：
+
+```python
+base_config=DataConfig(prompt_from_task=True)
+```
+
+并且 **不设置 `default_prompt`**。
+
+这两点配合的含义是：
+
+1. `prompt_from_task=True`：训练时，数据加载器会读取每个样本的 `task_index` 列
+2. 然后从合并数据集的 `tasks.jsonl` 里查出对应 prompt 字符串
+3. 自动写入 `data["prompt"]` 字段
+4. 模型在同一次训练中见到 3 种不同的 prompt
+5. 学会了 "不同 prompt → 不同动作轨迹" 的映射
+
+推理时：
+
+1. 客户端发送的 obs dict 里携带 `"prompt"` 字段
+2. 服务端的 `InjectDefaultPrompt(None)` 发现 prompt 已存在，不会覆盖
+3. 模型根据收到的 prompt 输出对应动作
+
+### 和单任务配置的关键区别
+
+| 项目 | 单任务配置（如 `xtrainer_rightarm_3camera`） | 多任务配置 `xtrainer_3cam_market` |
+|---|---|---|
+| 数据集 | 单任务，1 个 prompt | 合并后 3 个任务，3 个 prompt |
+| `default_prompt` | 写死一个固定 prompt | **不设**（`None`） |
+| `prompt_from_task` | `True`（但只有 1 个 task 没区别） | `True`，训练时每个样本自动取对应 prompt |
+| 推理行为 | prompt 无所谓，只学了一个任务 | 靠客户端发不同 prompt 切换任务 |
+| 服务端启动 | 通常带 `--default_prompt` | **不带** `--default_prompt` |
+
+---
+
+### 1. 合并数据集
+
+合并脚本是：
+
+```text
+examples/Xtrainer/merge_market_datasets.py
+```
+
+它的作用是：
+
+1. 依次读取 3 个源数据集的所有 parquet 文件
+2. 更新每个文件里的 `episode_index`、`task_index`、`index` 三列
+3. 按新编号写入合并输出目录
+4. 生成合并后的 `tasks.jsonl`、`episodes.jsonl`、`episodes_stats.jsonl`、`info.json`
+
+运行命令：
+
+```bash
+cd /home/chaijin/openpi
+source .venv/bin/activate
+
+python examples/Xtrainer/merge_market_datasets.py
+```
+
+成功后应该检查这些文件存在：
+
+```text
+/data2/chaijin/lerobot_v2.1_data/market_3task_rightarm/meta/info.json
+/data2/chaijin/lerobot_v2.1_data/market_3task_rightarm/meta/tasks.jsonl
+/data2/chaijin/lerobot_v2.1_data/market_3task_rightarm/meta/episodes.jsonl
+/data2/chaijin/lerobot_v2.1_data/market_3task_rightarm/meta/episodes_stats.jsonl
+/data2/chaijin/lerobot_v2.1_data/market_3task_rightarm/data/chunk-000/
+```
+
+验证 `tasks.jsonl` 内容应该是 3 行：
+
+```bash
+cat /data2/chaijin/lerobot_v2.1_data/market_3task_rightarm/meta/tasks.jsonl
+```
+
+期望输出类似：
+
+```json
+{"task_index": 0, "task": "from snack cabinet grab green leshi chip bag and put it into the yellow desk with right hand"}
+{"task_index": 1, "task": "from snack cabinet grab red kebike chip and put it into the yellow desk with right hand"}
+{"task_index": 2, "task": "from snack cabinet grab black pepsi coke and put it into the yellow desk with right hand"}
+```
+
+注意：
+
+1. 如果输出目录已存在，脚本会拒绝覆盖并退出
+2. 如果需要重新合并，先手动删除输出目录
+
+### 2. 计算 norm_stats
+
+```bash
+cd /home/chaijin/openpi
+source .venv/bin/activate
+
+export CUDA_VISIBLE_DEVICES=0
+python scripts/compute_norm_stats.py --config-name xtrainer_3cam_market
+```
+
+成功后应该出现：
+
+```text
+/data2/chaijin/lerobot_v2.1_data/market_3task_rightarm/norm_stats.json
+```
+
+这里的 norm_stats 是在合并后的全部 3 个任务数据上统计的。
+
+这很重要：
+
+1. 训练和推理都用同一份 norm_stats
+2. 统计范围覆盖了所有任务的动作和状态空间
+3. 不能用单任务的 norm_stats 代替
+
+### 3. 训练（3 卡推荐）
+
+```bash
+cd /home/chaijin/openpi
+source .venv/bin/activate
+
+export CUDA_VISIBLE_DEVICES=0,1,2
+export JAX_PLATFORMS=cuda
+export XLA_PYTHON_CLIENT_PREALLOCATE=false
+
+python scripts/train.py xtrainer_3cam_market \
+  --exp_name market_3task_run1 \
+  --batch-size 6 \
+  --num-workers 6 \
+  --num-train-steps 100000 \
+  --save-interval 5000 \
+  --keep-period 5000 \
+  --eval-interval 500 \
+  --eval-batches 20 \
+  --log-interval 20 \
+  --lr-schedule.warmup-steps 2000 \
+  --lr-schedule.peak-lr 2.5e-5 \
+  --lr-schedule.decay-steps 100000 \
+  --lr-schedule.decay-lr 2.5e-6 \
+  --max_to_keep 10
+```
+
+checkpoint 会写到：
+
+```text
+/data2/chaijin/checkpoints/xtrainer_3cam_market/market_3task_run1
+```
+
+如果只是先做 smoke test：
+
+```bash
+cd /home/chaijin/openpi
+source .venv/bin/activate
+
+export CUDA_VISIBLE_DEVICES=0
+export JAX_PLATFORMS=cuda
+export XLA_PYTHON_CLIENT_PREALLOCATE=false
+
+python scripts/train.py xtrainer_3cam_market \
+  --exp_name market_3task_smoke \
+  --batch-size 3 \
+  --num-train-steps 2000 \
+  --save-interval 500 \
+  --log-interval 10
+```
+
+### 4. 多任务服务端启动
+
+```bash
+cd /home/chaijin/openpi
+source .venv/bin/activate
+
+CUDA_VISIBLE_DEVICES=0 python scripts/serve_policy.py \
+  --port 8000 \
+  policy:checkpoint \
+  --policy.config xtrainer_3cam_market \
+  --policy.dir /data2/chaijin/checkpoints/xtrainer_3cam_market/market_3task_run1/<step>
+```
+
+把 `<step>` 替换成实际的 checkpoint step 号，例如 `50000`。
+
+注意这里和单任务启动的关键区别：
+
+1. **不传 `--default_prompt`**
+2. 因为多任务场景下 prompt 必须由客户端每次请求携带
+3. 如果传了固定的 `default_prompt`，当客户端不传 prompt 时会回退到这个默认值，可能导致行为不符预期
+
+### 5. 多任务客户端推理
+
+客户端脚本和单臂三摄像头完全相同，区别只在 `--prompt` 参数。
+
+#### 抓乐事薯片
+
+```bash
+cd /home/chaijin/openpi
+source .venv/bin/activate
+
+python examples/Xtrainer/inference_xtrainer.py \
+  --host 127.0.0.1 \
+  --port 8000 \
+  --single-arm-right \
+  --prompt "from snack cabinet grab green leshi chip bag and put it into the yellow desk with right hand"
+```
+
+#### 抓可比克薯片
+
+```bash
+cd /home/chaijin/openpi
+source .venv/bin/activate
+
+python examples/Xtrainer/inference_xtrainer.py \
+  --host 127.0.0.1 \
+  --port 8000 \
+  --single-arm-right \
+  --prompt "from snack cabinet grab red kebike chip and put it into the yellow desk with right hand"
+```
+
+#### 抓百事可乐
+
+```bash
+cd /home/chaijin/openpi
+source .venv/bin/activate
+
+python examples/Xtrainer/inference_xtrainer.py \
+  --host 127.0.0.1 \
+  --port 8000 \
+  --single-arm-right \
+  --prompt "from snack cabinet grab black pepsi coke and put it into the yellow desk with right hand"
+```
+
+#### dry-run 验证
+
+```bash
+cd /home/chaijin/openpi
+source .venv/bin/activate
+
+python examples/Xtrainer/inference_xtrainer.py \
+  --host 127.0.0.1 \
+  --port 8000 \
+  --single-arm-right \
+  --dry-run \
+  --debug-dump \
+  --prompt "from snack cabinet grab green leshi chip bag and put it into the yellow desk with right hand"
+```
+
+### 6. 客户端发送的数据格式
+
+客户端每次推理调用时，发送给服务端的 observation dict 结构如下：
+
+```python
+obs = {
+    "state": np.array([j1, j2, j3, j4, j5, j6, gripper], dtype=np.float32),  # shape (7,)
+    "images": {
+        "cam_high":        np.ndarray,  # shape (3, 224, 224), dtype uint8, RGB
+        "cam_low":         np.ndarray,  # shape (3, 224, 224), dtype uint8, RGB
+        "cam_right_wrist": np.ndarray,  # shape (3, 224, 224), dtype uint8, RGB
+    },
+    "prompt": "from snack cabinet grab green leshi chip bag and put it into the yellow desk with right hand",
+}
+```
+
+服务端返回的 result dict 结构如下：
+
+```python
+result = {
+    "actions": np.ndarray,       # shape (horizon, 7), dtype float64
+    "server_timing": {
+        "infer_ms": float,       # 推理耗时（毫秒）
+        "prev_total_ms": float,  # 上一次循环总耗时（毫秒）
+    },
+}
+```
+
+切换任务只需要改 `obs["prompt"]` 的值，其他字段完全不变。
+
+### 7. 语音 AI agent 动态切换任务的集成方式
+
+如果你的上层业务是语音 AI agent 动态派发机器人任务，集成方式是：
+
+1. 服务端只启动一次，加载多任务模型，保持常驻
+2. AI agent 根据语音指令解析出商品名称
+3. 将商品名称映射到对应的 prompt 字符串
+4. 客户端在每轮推理循环的 `build_observation()` 里填入当前 prompt
+5. 不需要重启服务端、不需要重新加载模型、不需要预热
+
+示例映射表：
+
+```python
+PROMPT_MAP = {
+    "乐事薯片": "from snack cabinet grab green leshi chip bag and put it into the yellow desk with right hand",
+    "可比克薯片": "from snack cabinet grab red kebike chip and put it into the yellow desk with right hand",
+    "百事可乐": "from snack cabinet grab black pepsi coke and put it into the yellow desk with right hand",
+}
+```
+
+AI agent 下发 `"乐事薯片"` 时，客户端查表得到对应 prompt，填入 obs 即可。
+
+### 8. 多任务方案的闭环关系
+
+这套配置的闭环是：
+
+1. 数据读取目录：`/data2/chaijin/lerobot_v2.1_data/market_3task_rightarm`
+2. `norm_stats.json` 读取目录：`/data2/chaijin/lerobot_v2.1_data/market_3task_rightarm`
+3. 任务文本来源：`tasks.jsonl` 里的 3 条 prompt
+4. 模型输入：3 路图像 + 7 维 state + 7 维 action
+5. checkpoint 输出根目录：`/data2/chaijin/checkpoints`
+6. 推理时 prompt 来源：客户端每次请求携带
+
+只要这 6 个点保持一致，这套多任务训练和推理就是闭合可用的。
+
+### 9. 多任务完整命令汇总
+
+#### 合并数据集
+
+```bash
+cd /home/chaijin/openpi && source .venv/bin/activate
+python examples/Xtrainer/merge_market_datasets.py
+```
+
+#### 计算 norm_stats
+
+```bash
+cd /home/chaijin/openpi && source .venv/bin/activate
+CUDA_VISIBLE_DEVICES=0 python scripts/compute_norm_stats.py --config-name xtrainer_3cam_market
+```
+
+#### smoke test
+
+```bash
+cd /home/chaijin/openpi && source .venv/bin/activate
+export CUDA_VISIBLE_DEVICES=0 && export JAX_PLATFORMS=cuda && export XLA_PYTHON_CLIENT_PREALLOCATE=false
+python scripts/train.py xtrainer_3cam_market --exp_name market_3task_smoke --batch-size 3 --num-train-steps 2000 --save-interval 500 --log-interval 10
+```
+
+#### 正式训练
+
+```bash
+cd /home/chaijin/openpi && source .venv/bin/activate
+export CUDA_VISIBLE_DEVICES=0,1,2 && export JAX_PLATFORMS=cuda && export XLA_PYTHON_CLIENT_PREALLOCATE=false
+python scripts/train.py xtrainer_3cam_market \
+  --exp_name market_3task_run1 \
+  --batch-size 6 --num-workers 6 --num-train-steps 100000 \
+  --save-interval 5000 --keep-period 5000 --eval-interval 500 --eval-batches 20 --log-interval 20 \
+  --lr-schedule.warmup-steps 2000 --lr-schedule.peak-lr 2.5e-5 --lr-schedule.decay-steps 100000 --lr-schedule.decay-lr 2.5e-6 \
+  --max_to_keep 10
+```
+
+#### 启动服务端
+
+```bash
+cd /home/chaijin/openpi && source .venv/bin/activate
+CUDA_VISIBLE_DEVICES=0 python scripts/serve_policy.py --port 8000 policy:checkpoint --policy.config xtrainer_3cam_market --policy.dir /data2/chaijin/checkpoints/xtrainer_3cam_market/market_3task_run1/<step>
+```
+
+#### 推理（按需替换 prompt）
+
+```bash
+cd /home/chaijin/openpi && source .venv/bin/activate
+python examples/Xtrainer/inference_xtrainer.py --host 127.0.0.1 --port 8000 --single-arm-right --prompt "<对应任务的 prompt>"
+```
