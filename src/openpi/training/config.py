@@ -393,11 +393,31 @@ class LeRobotSnackRightArmDataConfig(LeRobotAlohaDataConfig):
                 outputs=[_transforms.AbsoluteActions(delta_action_mask)],
             )
 
+        base_config = self.create_base_config(assets_dirs, model_config)
+        repack_transforms = self.repack_transforms
+        if base_config.prompt_from_task:
+            repack_transforms = _transforms.Group(
+                inputs=[
+                    _transforms.RepackTransform(
+                        {
+                            "images": {
+                                "cam_high": "observation.images.cam_high",
+                                "cam_low": "observation.images.cam_bottom",
+                                "cam_right_wrist": "observation.images.cam_right_wrist",
+                            },
+                            "state": "observation.state",
+                            "actions": "action",
+                            "prompt": "prompt",
+                        }
+                    )
+                ]
+            )
+
         model_transforms = ModelTransformFactory(default_prompt=self.default_prompt)(model_config)
 
         return dataclasses.replace(
-            self.create_base_config(assets_dirs, model_config),
-            repack_transforms=self.repack_transforms,
+            base_config,
+            repack_transforms=repack_transforms,
             data_transforms=data_transforms,
             model_transforms=model_transforms,
             action_sequence_keys=self.action_sequence_keys,
@@ -985,7 +1005,7 @@ _CONFIGS = [
                 asset_id="market_3task_rightarm",
             ),
             dataset_split="train",
-            validation_ratio=0.1,
+            validation_ratio=0.05,
             split_seed=42,
             base_config=DataConfig(prompt_from_task=True),
         ),
@@ -996,7 +1016,7 @@ _CONFIGS = [
                 asset_id="market_3task_rightarm",
             ),
             dataset_split="val",
-            validation_ratio=0.1,
+            validation_ratio=0.05,
             split_seed=42,
             base_config=DataConfig(prompt_from_task=True),
         ),
