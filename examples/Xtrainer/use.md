@@ -2620,3 +2620,73 @@ CUDA_VISIBLE_DEVICES=0 python scripts/serve_policy.py --port 8000 policy:checkpo
 cd /home/chaijin/openpi && source .venv/bin/activate
 python examples/Xtrainer/inference_xtrainer.py --host 127.0.0.1 --port 8000 --single-arm-right --prompt "<对应任务的 prompt>"
 ```
+
+---
+
+## 十、xtrainer_3cam_market_rightarm：全量数据训练（无验证集）
+
+### 与 xtrainer_3cam_market 的区别
+
+| 项目 | xtrainer_3cam_market | xtrainer_3cam_market_rightarm |
+|---|---|---|
+| `dataset_split` | `"train"` (95%) | `"all"` (100%) |
+| `validation_ratio` | 0.05 | — |
+| `val_data` | 有（5% 验证集） | 无 |
+| `eval_interval` | 200 | — |
+
+适合数据量较少、不想浪费任何一条数据用于验证时使用。
+
+### 数据集
+
+与 `xtrainer_3cam_market` 完全相同，使用已合并好的三任务数据集：
+```
+/data2/chaijin/lerobot_v2.1_data/market_3task_rightarm/
+```
+
+### 计算 norm_stats
+
+norm_stats 与 `xtrainer_3cam_market` 共用同一份（数据集相同），无需重复计算。若尚未计算：
+
+```bash
+cd /home/chaijin/openpi && source .venv/bin/activate
+CUDA_VISIBLE_DEVICES=0 python scripts/compute_norm_stats.py --config-name xtrainer_3cam_market_rightarm
+```
+
+### smoke test
+
+```bash
+cd /home/chaijin/openpi && source .venv/bin/activate
+export CUDA_VISIBLE_DEVICES=0 && export JAX_PLATFORMS=cuda && export XLA_PYTHON_CLIENT_PREALLOCATE=false
+python scripts/train.py xtrainer_3cam_market_rightarm --exp_name market_alldata_smoke --batch-size 3 --num-train-steps 2000 --save-interval 500 --log-interval 10
+```
+
+### 正式训练
+
+```bash
+cd /home/chaijin/openpi && source .venv/bin/activate
+export CUDA_VISIBLE_DEVICES=0,1,2 && export JAX_PLATFORMS=cuda && export XLA_PYTHON_CLIENT_PREALLOCATE=false
+python scripts/train.py xtrainer_3cam_market_rightarm \
+  --exp_name market_alldata_run1 \
+  --batch-size 6 --num-workers 6 --num-train-steps 300000 \
+  --save-interval 10000 --keep-period 10000 --log-interval 50 \
+  --lr-schedule.warmup-steps 2000 --lr-schedule.peak-lr 2.5e-5 --lr-schedule.decay-steps 300000 --lr-schedule.decay-lr 2.5e-6 \
+  --max_to_keep 20
+```
+
+> 注意：`CUDA_VISIBLE_DEVICES` 必须用**英文逗号**，中文逗号会导致 JAX 找不到 GPU。
+
+### 启动服务端
+
+```bash
+cd /home/chaijin/openpi && source .venv/bin/activate
+CUDA_VISIBLE_DEVICES=0 python scripts/serve_policy.py --port 8000 policy:checkpoint \
+  --policy.config xtrainer_3cam_market_rightarm \
+  --policy.dir /data2/chaijin/checkpoints/xtrainer_3cam_market_rightarm/market_alldata_run1/<step>
+```
+
+### 推理（按需替换 prompt）
+
+```bash
+cd /home/chaijin/openpi && source .venv/bin/activate
+python examples/Xtrainer/inference_xtrainer.py --host 127.0.0.1 --port 8000 --single-arm-right --prompt "<对应任务的 prompt>"
+```

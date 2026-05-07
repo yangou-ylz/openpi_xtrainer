@@ -1044,6 +1044,49 @@ _CONFIGS = [
         ema_decay=None,
         wandb_enabled=False,
     ),
+    TrainConfig(
+        name="xtrainer_3cam_market_rightarm",
+        model=pi0_config.Pi0Config(
+            pi05=True,
+            paligemma_variant="gemma_2b_lora",
+            action_expert_variant="gemma_300m_lora",
+            image_keys=(
+                "base_0_rgb",
+                "base_1_rgb",
+                "right_wrist_0_rgb",
+            ),
+        ),
+        data=LeRobotSnackRightArmDataConfig(
+            repo_id="/data2/chaijin/lerobot_v2.1_data/market_3task_rightarm",
+            assets=AssetsConfig(
+                assets_dir="/data2/chaijin/lerobot_v2.1_data",
+                asset_id="market_3task_rightarm",
+            ),
+            dataset_split="all",
+            base_config=DataConfig(prompt_from_task=True),
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader(
+            "gs://openpi-assets/checkpoints/pi05_base/params"
+        ),
+        freeze_filter=pi0_config.Pi0Config(
+            pi05=True,
+            paligemma_variant="gemma_2b_lora",
+            action_expert_variant="gemma_300m_lora",
+            image_keys=(
+                "base_0_rgb",
+                "base_1_rgb",
+                "right_wrist_0_rgb",
+            ),
+        ).get_freeze_filter(),
+        batch_size=3,
+        num_workers=5,
+        num_train_steps=100000,
+        log_interval=10,
+        save_interval=5000,
+        checkpoint_base_dir="/data2/chaijin/checkpoints",
+        ema_decay=None,
+        wandb_enabled=False,
+    ),
 
 
     TrainConfig(
